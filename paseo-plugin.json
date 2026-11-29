@@ -1,0 +1,6 @@
+{
+  "id": "antigravity-forms-provider",
+  "name": "Antigravity 问答表单",
+  "description": "可独立选择的 Antigravity 供给方，支持 Paseo 原生问答卡片。",
+  "requirements": { "paseo": ">=0.17.4" }
+}
