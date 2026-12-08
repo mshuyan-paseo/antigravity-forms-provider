@@ -42,6 +42,9 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { method, id, params, result } = JSON.parse(line);
   switch (method) {
     case "initialize":
+      // Test-only: lets a launch fail the ACP handshake without changing command/args/SSH env,
+      // so status-cache tests can exercise connect-failure invalidation on the same cache key.
+      if (process.env.AGY_TEST_FAIL_CONNECT) process.exit(1);
       elicitation = !!params.clientCapabilities?.elicitation?.form;
       send({
         id,
