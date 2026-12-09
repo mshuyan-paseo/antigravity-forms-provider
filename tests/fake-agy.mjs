@@ -3,6 +3,7 @@ import { createInterface } from "node:readline";
 const nativeId = "native-session";
 const modes = { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] };
 let activeSessionId = nativeId;
+let newSessionCount = 0;
 let lastOpen = null;
 let turn;
 let question;
@@ -17,7 +18,7 @@ const finish = (stopReason, content) => {
   turn = undefined;
 };
 const ask = () => send({ id: question, method: "elicitation/create", params: {
-  sessionId: nativeId, mode: "form", message: "Choose direction",
+  sessionId: activeSessionId, mode: "form", message: "Choose direction",
   requestedSchema: { type: "object", properties: {
     direction: { type: "string", title: "Direction", oneOf: [{ const: "keep", title: "Keep" }, { const: "change", title: "Change" }] },
     reason: { type: "string", title: "Reason" },
@@ -34,7 +35,7 @@ const askOfficial = () => {
   const other = (title) => ({ type: "string", title: "Other", description: "Optional free-form answer to: " + title });
   update("tool_call", { toolCallId, name: "ask_question", title: "Run ask_question", kind: "other", status: "in_progress", rawInput });
   send({ id: question, method: "elicitation/create", params: {
-    sessionId: nativeId, toolCallId, mode: "form", message: "The agent has 2 questions.",
+    sessionId: activeSessionId, toolCallId, mode: "form", message: "The agent has 2 questions.",
     requestedSchema: { type: "object", properties: { q1: choices(title1), q1_other: other(title1), q2: choices(title2), q2_other: other(title2) } },
   } });
 };
@@ -58,9 +59,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       break;
     case "session/new":
-      activeSessionId = nativeId;
+      activeSessionId = `${nativeId}-${++newSessionCount}`;
       lastOpen = { method, sessionId: null, meta: params?._meta ?? null };
-      send({ id, result: { sessionId: nativeId, modes } });
+      send({ id, result: { sessionId: activeSessionId, modes } });
       update("available_commands_update", { availableCommands: [] });
       break;
     case "session/load":
@@ -90,7 +91,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       else if (scenario === "exit") { ask(); setTimeout(() => process.exit(3), 400); }
       else if (scenario === "terminal") { ask(); setTimeout(() => finish("end_turn", { stopped: true }), 400); }
       else if (scenario === "unsupported") send({ id: question, method: "elicitation/create", params: {
-        sessionId: nativeId, mode: "url", message: "Open URL", url: "https://example.invalid",
+        sessionId: activeSessionId, mode: "url", message: "Open URL", url: "https://example.invalid",
       } });
       else ask();
       break;

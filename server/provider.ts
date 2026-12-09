@@ -3,6 +3,7 @@ import { runAcpProviderWithForms } from "./acp-forms.ts";
 import { sanitizeAntigravityLaunch } from "./launch-guard.ts";
 import { createStatusCache } from "./status-cache.ts";
 import { createUpstreamRegistration } from "./upstream/provider.ts";
+import type { ExecCommandLike } from "./ephemeral-cleanup.ts";
 
 export interface AntigravityFormsProviderOptions {
   /** Injectable clock and TTLs for deterministic tests; defaults keep the no-argument call unchanged. */
@@ -10,12 +11,14 @@ export interface AntigravityFormsProviderOptions {
   freshTtlMs?: number;
   staleTtlMs?: number;
   negativeTtlMs?: number;
+  /** Injectable cleanup runner for ephemeral native sessions; defaults to `@getpaseo/plugin/server` `execCommand`. */
+  runClean?: ExecCommandLike;
 }
 
 export function createAntigravityFormsProvider(
   options: AntigravityFormsProviderOptions = {},
 ): ProviderRegistration {
-  const upstream = createUpstreamRegistration(runAcpProviderWithForms);
+  const upstream = createUpstreamRegistration((providerOptions) => runAcpProviderWithForms(providerOptions, options.runClean));
   const upstreamStatus = upstream.status;
   const upstreamInstallation = upstream.installation;
   const upstreamInspect = upstreamInstallation?.inspect;

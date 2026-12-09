@@ -1,23 +1,59 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { runAcpProvider, type AcpStream, type AcpStreamMessage, type RunAcpProviderOptions } from "@getpaseo/plugin/server/acp";
-import { ProviderEventSchema, type ProviderEvent, type ProviderConnectRequest, type ProviderInput,
+import { ProviderEventSchema, type ProviderEvent, type ProviderConnectRequest, type ProviderInput, type ProviderPersistence,
   type ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { answerElicitationForm, parseElicitationForm, type ParsedElicitationForm } from "./forms.ts";
 import { connectStdio } from "./stdio.ts";
+import { createEphemeralCleanup, type EphemeralCleanup, type ExecCommandLike } from "./ephemeral-cleanup.ts";
 
 const prefix = "antigravity-form:";
+const EPHEMERAL_NATIVE_IDS_LIMIT = 1000;
 type RpcId = string | number;
 type Emit = (event: ProviderEvent) => void;
-type InputOf<K extends ProviderInput["type"]> = Extract<ProviderInput, { type: K }>;
-type LaunchScope = { sessionId?: string; cwd?: string; env: Readonly<Record<string, string>> };
+type LaunchScope = { sessionId?: string; cwd?: string; env: Readonly<Record<string, string>>; ephemeral?: boolean };
 type Pending = { rpcId: RpcId; form: ParsedElicitationForm; replying: boolean };
+
+class BoundedSet {
+  private readonly set = new Set<string>();
+  private readonly order: string[] = [];
+  private readonly limit: number;
+
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+
+  add(value: string): this {
+    if (this.set.has(value)) return this;
+    this.set.add(value);
+    this.order.push(value);
+    while (this.order.length > this.limit) {
+      const oldest = this.order.shift()!;
+      this.set.delete(oldest);
+    }
+    return this;
+  }
+
+  has(value: string): boolean {
+    return this.set.has(value);
+  }
+}
 const toRecord = (value: unknown) => typeof value === "object" && value !== null && !Array.isArray(value)
   ? value as Record<string, unknown> : {};
+
+/** Read the native Antigravity session id encoded in a Paseo persistence blob. */
+function readNativeSessionId(persistence: ProviderPersistence | undefined): string | undefined {
+  if (!persistence || typeof persistence.data !== "object" || persistence.data === null || Array.isArray(persistence.data)) {
+    return undefined;
+  }
+  const data = persistence.data as Record<string, unknown>;
+  return typeof data.sessionId === "string" ? data.sessionId : undefined;
+}
 
 function connectWithForms(
   options: Extract<RunAcpProviderOptions, { command: readonly [string, ...string[]] }>,
   request: ProviderConnectRequest,
+  runClean?: ExecCommandLike,
 ) {
   const launch = request.launch ?? {
     command: options.command?.[0] ?? "agy",
@@ -27,6 +63,7 @@ function connectWithForms(
   const scopes = new AsyncLocalStorage<LaunchScope>();
   const sessions = new Map<string, ReturnType<typeof wrapTransport>>();
   const transports = new Set<ReturnType<typeof wrapTransport>>();
+  const ephemeralNativeIds = new BoundedSet(EPHEMERAL_NATIVE_IDS_LIMIT);
   const listeners = new Set<Emit>();
   const emit: Emit = (event) => {
     const parsed = ProviderEventSchema.parse(event);
@@ -34,12 +71,13 @@ function connectWithForms(
   };
   const { command: _command, ...rest } = options;
   const forms = request.capabilities.includes("permission");
+  const ephemeralCleanup = createEphemeralCleanup({ launch, ...(runClean && { runClean }) });
   const adapter = runAcpProvider({
     ...rest,
     connector() {
       const scope = scopes.getStore();
       const transport = connectStdio(launch, scope?.cwd, scope?.env ?? {});
-      const adapted = wrapTransport(transport, forms ? scope?.sessionId : undefined, emit, () => {
+      const adapted = wrapTransport(transport, forms ? scope?.sessionId : undefined, scope?.ephemeral ?? false, ephemeralNativeIds, ephemeralCleanup, emit, () => {
         transports.delete(adapted);
         if (scope?.sessionId && sessions.get(scope.sessionId) === adapted) sessions.delete(scope.sessionId);
       });
@@ -53,7 +91,7 @@ function connectWithForms(
     let closing: Promise<void> | undefined;
     return {
       version: base.version,
-      capabilities: base.capabilities,
+      capabilities: [...new Set([...base.capabilities, "session.archive", "session.unarchive"])],
       async send(input: ProviderInput) {
         if (closing) throw Error("Antigravity ACP connection is closed");
         if (input.type === "session.permission" && input.permissionId.startsWith(prefix)) {
@@ -62,13 +100,23 @@ function connectWithForms(
           await transport.respond(input);
           return;
         }
+        if (input.type === "session.archive" || input.type === "session.unarchive") {
+          const nativeSessionId = readNativeSessionId(input.persistence);
+          if (nativeSessionId && ephemeralNativeIds.has(nativeSessionId)) {
+            await ephemeralCleanup.schedule(nativeSessionId);
+          }
+          emit({ type: "request.completed", requestId: input.requestId });
+          return;
+        }
         if (input.type === "session.open") {
           // The SDK starts its per-session connector from inside send's asynchronous work.
           // Carry launch information through that call chain, never through a shared current session.
-          return scopes.run({ sessionId: input.sessionId, cwd: input.config.cwd, env: input.config.env }, () => base.send(input));
+          const isResuming = !!input.persistence;
+          const ephemeral = input.config.persist === false && !isResuming;
+          return scopes.run({ sessionId: input.sessionId, cwd: input.config.cwd, env: input.config.env, ephemeral }, () => base.send(input));
         }
         if (input.type === "catalog") {
-          return scopes.run({ cwd: input.cwd, env: {} }, () => base.send(input));
+          return scopes.run({ cwd: input.cwd, env: {}, ephemeral: true }, () => base.send(input));
         }
         return base.send(input);
       },
@@ -85,6 +133,7 @@ function connectWithForms(
           off();
           listeners.clear();
           scopes.disable();
+          await ephemeralCleanup.dispose();
         })();
         return closing;
       },
@@ -95,6 +144,9 @@ function connectWithForms(
 function wrapTransport(
   source: AcpStream & { stop(): Promise<void> },
   sessionId: string | undefined,
+  ephemeral: boolean,
+  ephemeralNativeIds: BoundedSet,
+  ephemeralCleanup: EphemeralCleanup,
   emit: Emit,
   onClosed: () => void,
 ) {
@@ -104,6 +156,8 @@ function wrapTransport(
   const askQuestionCalls = new Set<string>();
   let prompt: { id: RpcId; nativeSessionId: string } | undefined;
   let stopped = false;
+  let newSessionRpcId: RpcId | undefined;
+  let capturedNativeSessionId: string | undefined;
   // The phone and desktop share the daemon. Invalidate exactly once before delivering a second click.
   const resolve = (id: string) => {
     if (pending.delete(id) && sessionId) emit({ type: "session.permission_resolved", sessionId, permissionId: id });
@@ -115,6 +169,9 @@ function wrapTransport(
     prompt = undefined;
     askQuestionCalls.clear();
     for (const id of pending.keys()) resolve(id);
+    if (capturedNativeSessionId) {
+      void ephemeralCleanup.schedule(capturedNativeSessionId).catch(() => {});
+    }
     onClosed();
   };
   const cancelForms = () => {
@@ -168,6 +225,13 @@ function wrapTransport(
               continue;
             }
             if (prompt && !("method" in frame) && frame.id === prompt.id) cancelForms();
+            if (newSessionRpcId !== undefined && !("method" in frame) && frame.id === newSessionRpcId && "result" in frame) {
+              const result = toRecord(frame.result);
+              if (typeof result.sessionId === "string") {
+                capturedNativeSessionId = result.sessionId;
+                ephemeralNativeIds.add(capturedNativeSessionId);
+              }
+            }
             controller.enqueue(frame);
             return;
           }
@@ -195,6 +259,10 @@ function wrapTransport(
               (typeof frame.id === "string" || typeof frame.id === "number") && typeof args.sessionId === "string") {
             prompt = { id: frame.id, nativeSessionId: args.sessionId };
           }
+          if (ephemeral && frame.method === "session/new" && "id" in frame &&
+              (typeof frame.id === "string" || typeof frame.id === "number")) {
+            newSessionRpcId = frame.id;
+          }
           if (frame.method === "session/cancel" || frame.method === "session/close") cancelForms();
         }
         return writer.write(frame);
@@ -205,7 +273,7 @@ function wrapTransport(
   };
   return {
     stream,
-    async respond(input: InputOf<"session.permission">) {
+    async respond(input: Extract<ProviderInput, { type: "session.permission" }>) {
       const item = pending.get(input.permissionId);
       if (stopped || !item || item.replying) throw Error("This Antigravity form is no longer waiting for an answer");
       const answer = answerElicitationForm(item.form, input.response);
@@ -224,10 +292,10 @@ function wrapTransport(
 }
 
 /** Decorate only the ACP connection, retaining the original provider registration. */
-export function runAcpProviderWithForms(options: RunAcpProviderOptions): ProviderRegistration {
+export function runAcpProviderWithForms(options: RunAcpProviderOptions, runClean?: ExecCommandLike): ProviderRegistration {
   if (!options.command) throw Error("Antigravity form bridge needs a command-backed ACP provider");
   return {
     ...runAcpProvider(options),
-    connect: (request) => connectWithForms(options, request),
+    connect: (request) => connectWithForms(options, request, runClean),
   };
 }

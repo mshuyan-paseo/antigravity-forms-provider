@@ -7,7 +7,25 @@ export interface LaunchLike {
 }
 
 const BRIDGE_PATH_PATTERN = /[\\/]agy-bridge\.mjs$/i;
-const AGY_EXECUTABLE_PATTERN = /(?:^|[\\/])agy(?:\.exe)?$/i;
+export const AGY_EXECUTABLE_PATTERN = /(?:^|[\\/])agy(?:\.exe)?$/i;
+
+/**
+ * Resolves the actual Antigravity executable from a launch descriptor.
+ *
+ * When the launch uses the `agy-bridge.mjs` wrapper, the real executable is the third
+ * positional argument (`args[2]`). This is independent of whether the bridge file still
+ * exists on disk, so cleanup can target the true `agy` binary even when the bridge is
+ * present.
+ */
+export function resolveAgyExecutable(launch: LaunchLike): string {
+  if (launch.args.length < 3) return launch.command;
+  const [bridgePath, , targetCommand] = launch.args;
+  if (typeof bridgePath !== "string" || typeof targetCommand !== "string") return launch.command;
+  if (!BRIDGE_PATH_PATTERN.test(bridgePath) || !AGY_EXECUTABLE_PATTERN.test(targetCommand)) {
+    return launch.command;
+  }
+  return targetCommand;
+}
 
 /**
  * Unwraps an `agy-bridge.mjs` launch command back to the underlying `agy` executable when the

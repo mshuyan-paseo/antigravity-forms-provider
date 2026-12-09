@@ -15,6 +15,7 @@ import { sanitizeAntigravityLaunch } from "../server/launch-guard.ts";
 import { createAntigravityFormsProvider } from "../server/provider.ts";
 import { runAcpProviderWithForms } from "../server/acp-forms.ts";
 import { createUpstreamRegistration } from "../server/upstream/provider.ts";
+import type { ExecCommandLike } from "../server/ephemeral-cleanup.ts";
 
 const fixture = fileURLToPath(new URL("./fake-agy.mjs", import.meta.url));
 const workdir = fileURLToPath(new URL(".", import.meta.url)).replace(/[\\/]$/, "");
@@ -324,4 +325,132 @@ test("sanitizeAntigravityLaunch keeps intact bridge intact and unwraps missing b
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+function runCleanProvider() {
+  const cleaned: string[] = [];
+  const runClean: ExecCommandLike = async (_command, args) => {
+    assert.deepEqual(args.slice(0, 3), ["conversations", "clean", "--yes"]);
+    cleaned.push(args[3]!);
+    return { stdout: "", stderr: "" };
+  };
+  const provider = createAntigravityFormsProvider({ runClean });
+  return { provider, cleaned };
+}
+
+test("catalog creates an ephemeral native session and cleans it up on close", async (t) => {
+  const { provider, cleaned } = runCleanProvider();
+  const { connection, wait } = await setup(t, provider);
+  await connection.send({ type: "catalog", requestId: "catalog-1", cwd: workdir });
+  await wait("catalog", (e) => e.requestId === "catalog-1");
+  await connection.close();
+  assert.equal(cleaned.length, 1);
+  assert.match(cleaned[0]!, /^native-session/);
+});
+
+test("non-persistent session.open cleans up the ephemeral native session on close", async (t) => {
+  const { provider, cleaned } = runCleanProvider();
+  const { connection, wait } = await setup(t, provider);
+  await connection.send({
+    type: "session.open",
+    sessionId: "ephemeral",
+    requestId: "open-ephemeral",
+    history: "skip",
+    config: { cwd: workdir, env: {}, mcpServers: {}, settings: {}, persist: false },
+  });
+  await wait("session.ready", (e) => e.sessionId === "ephemeral");
+  await connection.close();
+  assert.equal(cleaned.length, 1);
+  assert.match(cleaned[0]!, /^native-session/);
+});
+
+test("persistent session.open does not clean up the native session", async (t) => {
+  const { provider, cleaned } = runCleanProvider();
+  const { connection, wait } = await setup(t, provider);
+  await connection.send({
+    type: "session.open",
+    sessionId: "persistent",
+    requestId: "open-persistent",
+    history: "skip",
+    config: { cwd: workdir, env: {}, mcpServers: {}, settings: {}, persist: true },
+  });
+  await wait("session.ready", (e) => e.sessionId === "persistent");
+  await connection.close();
+  assert.deepEqual(cleaned, []);
+});
+
+test("resuming a session with session.load does not clean up the native session", async (t) => {
+  const { provider, cleaned } = runCleanProvider();
+  const { connection, wait } = await setup(t, provider);
+  await connection.send({
+    type: "session.open",
+    sessionId: "resumed",
+    requestId: "open-resumed",
+    history: "skip",
+    persistence: { version: 1, data: { sessionId: "native-session" } },
+    config: { cwd: workdir, env: {}, mcpServers: {}, settings: {}, persist: true },
+  });
+  await wait("session.ready", (e) => e.sessionId === "resumed");
+  await connection.close();
+  assert.deepEqual(cleaned, []);
+});
+
+test("session.archive and session.unarchive complete without touching the ACP child", async (t) => {
+  const { provider, cleaned } = runCleanProvider();
+  const { connection, events, wait } = await setup(t, provider);
+  await connection.send({
+    type: "session.open",
+    sessionId: "archive-test",
+    requestId: "open-archive",
+    history: "skip",
+    config: { cwd: workdir, env: {}, mcpServers: {}, settings: {}, persist: true },
+  });
+  await wait("session.ready", (e) => e.sessionId === "archive-test");
+
+  await connection.send({
+    type: "session.archive",
+    requestId: "archive-req",
+    persistence: { version: 1, data: { sessionId: "some-native-session" } },
+  });
+  await wait("request.completed", (e) => e.requestId === "archive-req");
+  assert.ok(events.find((e) => e.type === "request.completed" && e.requestId === "archive-req"));
+
+  await connection.send({
+    type: "session.unarchive",
+    requestId: "unarchive-req",
+    persistence: { version: 1, data: { sessionId: "some-native-session" } },
+  });
+  await wait("request.completed", (e) => e.requestId === "unarchive-req");
+
+  await connection.close();
+  // No ephemeral cleanup happened because the session was persistent.
+  assert.deepEqual(cleaned, []);
+});
+
+test("session.archive of an ephemeral id triggers cleanup before completing", async (t) => {
+  const { provider, cleaned } = runCleanProvider();
+  const { connection, wait } = await setup(t, provider);
+  await connection.send({
+    type: "session.open",
+    sessionId: "archive-ephemeral",
+    requestId: "open-archive-ephemeral",
+    history: "skip",
+    config: { cwd: workdir, env: {}, mcpServers: {}, settings: {}, persist: false },
+  });
+  const opened = await wait("session.opened", (e) => e.sessionId === "archive-ephemeral");
+  assert.ok(opened.persistence && typeof opened.persistence === "object" && "data" in opened.persistence &&
+    typeof opened.persistence.data === "object" && opened.persistence.data !== null && !Array.isArray(opened.persistence.data) &&
+    "sessionId" in opened.persistence.data && typeof opened.persistence.data.sessionId === "string");
+  const nativeSessionId = (opened.persistence.data as Record<string, unknown>).sessionId as string;
+
+  await connection.send({
+    type: "session.archive",
+    requestId: "archive-ephemeral-req",
+    persistence: { version: 1, data: { sessionId: nativeSessionId } },
+  });
+  await wait("request.completed", (e) => e.requestId === "archive-ephemeral-req");
+  assert.equal(cleaned.length, 1);
+  assert.equal(cleaned[0], nativeSessionId);
+
+  await connection.close();
 });
