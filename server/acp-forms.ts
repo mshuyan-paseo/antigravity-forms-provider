@@ -100,11 +100,17 @@ function connectWithForms(
           await transport.respond(input);
           return;
         }
-        if (input.type === "session.archive" || input.type === "session.unarchive") {
+        if (input.type === "session.archive") {
+          // Only non-persistent (catalog / persist:false) native sessions are cleaned on archive.
           const nativeSessionId = readNativeSessionId(input.persistence);
           if (nativeSessionId && ephemeralNativeIds.has(nativeSessionId)) {
             await ephemeralCleanup.schedule(nativeSessionId);
           }
+          emit({ type: "request.completed", requestId: input.requestId });
+          return;
+        }
+        if (input.type === "session.unarchive") {
+          // Un-archiving resumes a session; it must never delete native data.
           emit({ type: "request.completed", requestId: input.requestId });
           return;
         }

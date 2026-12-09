@@ -454,3 +454,69 @@ test("session.archive of an ephemeral id triggers cleanup before completing", as
 
   await connection.close();
 });
+
+test("session.unarchive of an ephemeral id never triggers cleanup; only a later session.archive does", async (t) => {
+  const { provider, cleaned } = runCleanProvider();
+  const { connection, wait } = await setup(t, provider);
+  await connection.send({
+    type: "session.open",
+    sessionId: "unarchive-ephemeral",
+    requestId: "open-unarchive-ephemeral",
+    history: "skip",
+    config: { cwd: workdir, env: {}, mcpServers: {}, settings: {}, persist: false },
+  });
+  const opened = await wait("session.opened", (e) => e.sessionId === "unarchive-ephemeral");
+  assert.ok(opened.persistence && typeof opened.persistence === "object" && "data" in opened.persistence &&
+    typeof opened.persistence.data === "object" && opened.persistence.data !== null && !Array.isArray(opened.persistence.data) &&
+    "sessionId" in opened.persistence.data && typeof opened.persistence.data.sessionId === "string");
+  const nativeSessionId = (opened.persistence.data as Record<string, unknown>).sessionId as string;
+
+  // Un-archiving a non-persistent session must complete without ever running `agy conversations clean`,
+  // even though the native id is a known ephemeral id.
+  await connection.send({
+    type: "session.unarchive",
+    requestId: "unarchive-ephemeral-req",
+    persistence: { version: 1, data: { sessionId: nativeSessionId } },
+  });
+  await wait("request.completed", (e) => e.requestId === "unarchive-ephemeral-req");
+  assert.deepEqual(cleaned, []);
+
+  // An explicit archive of the same ephemeral session is what triggers cleanup, exactly once.
+  await connection.send({
+    type: "session.archive",
+    requestId: "archive-after-unarchive-req",
+    persistence: { version: 1, data: { sessionId: nativeSessionId } },
+  });
+  await wait("request.completed", (e) => e.requestId === "archive-after-unarchive-req");
+  assert.deepEqual(cleaned, [nativeSessionId]);
+
+  // Closing the connection must not re-run cleanup for the already cleaned id.
+  await connection.close();
+  assert.deepEqual(cleaned, [nativeSessionId]);
+});
+
+test("session.archive of a persistent session's native id never triggers cleanup", async (t) => {
+  const { provider, cleaned } = runCleanProvider();
+  const { connection, wait } = await setup(t, provider);
+  await connection.send({
+    type: "session.open",
+    sessionId: "archive-persistent",
+    requestId: "open-archive-persistent",
+    history: "skip",
+    config: { cwd: workdir, env: {}, mcpServers: {}, settings: {}, persist: true },
+  });
+  const opened = await wait("session.opened", (e) => e.sessionId === "archive-persistent");
+  assert.ok(opened.persistence && typeof opened.persistence === "object" && "data" in opened.persistence &&
+    typeof opened.persistence.data === "object" && opened.persistence.data !== null && !Array.isArray(opened.persistence.data) &&
+    "sessionId" in opened.persistence.data && typeof opened.persistence.data.sessionId === "string");
+  const nativeSessionId = (opened.persistence.data as Record<string, unknown>).sessionId as string;
+
+  await connection.send({
+    type: "session.archive",
+    requestId: "archive-persistent-req",
+    persistence: { version: 1, data: { sessionId: nativeSessionId } },
+  });
+  await wait("request.completed", (e) => e.requestId === "archive-persistent-req");
+  await connection.close();
+  assert.deepEqual(cleaned, []);
+});
